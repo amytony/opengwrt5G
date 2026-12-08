@@ -11,8 +11,8 @@ env:
   REPO_URL: https://github.com/immortalwrt/immortalwrt.git
   REPO_BRANCH: master
   NIKKI_FEED: https://github.com/nikkinikki-org/OpenWrt-nikki.git;main
-  PASSWALL_PKG_FEED: https://github.com/xiaorouji/openwrt-passwall-packages.git;main
-  PASSWALL2_FEED: https://github.com/xiaorouji/openwrt-passwall2.git;main
+  PASSWALL_PKG_FEED: https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main
+  PASSWALL2_FEED: https://github.com/Openwrt-Passwall/openwrt-passwall2.git;main
   # Honk 的實際 feed 位址請填在這裡（留空則跳過）
   HONK_FEED: ""
 
@@ -58,6 +58,10 @@ jobs:
           fi
           cat feeds.conf.default
           ./scripts/feeds update -a
+          # 任何一個 feed 沒拉下來就立刻報錯，並指出是哪一個
+          for f in $(awk '/^src-/{print $2}' feeds.conf.default); do
+            [ -d "feeds/$f" ] || { echo "::error::feed '$f' 拉取失敗，請檢查網址"; exit 1; }
+          done
           ./scripts/feeds install -a
 
       - name: Inject NRadio-C8-New688 DTS & Board Support
