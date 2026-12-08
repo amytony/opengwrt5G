@@ -6,6 +6,16 @@ on:
     branches:
       - main
 
+env:
+  # ---- 原始碼與 feeds 位址集中在這裡，避免再被截斷 ----
+  REPO_URL: https://github.com/immortalwrt/immortalwrt.git
+  REPO_BRANCH: master
+  NIKKI_FEED: https://github.com/nikkinikki-org/OpenWrt-nikki.git;main
+  PASSWALL_PKG_FEED: https://github.com/xiaorouji/openwrt-passwall-packages.git;main
+  PASSWALL2_FEED: https://github.com/xiaorouji/openwrt-passwall2.git;main
+  # Honk 的實際 feed 位址請填在這裡（留空則跳過）
+  HONK_FEED: ""
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -13,6 +23,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
 
       - name: Initialization environment
         env:
@@ -26,32 +42,42 @@ jobs:
             ninja-build p7zip p7zip-full patch pkgconf python3 python3-pyelftools python3-setuptools qemu-utils rsync \
             rustc cargo scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
 
-      - name: Clone ImmortalWrt Kernel 6.12 source code
+      - name: Clone ImmortalWrt source code
         run: |
-          git clone --depth 1 https://github.com -b master openwrt
+          git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" openwrt
+          grep -h "KERNEL_PATCHVER" openwrt/target/linux/mediatek/Makefile || true
 
-      - name: Add Nikki & Honk Feeds and Update All Feeds
+      - name: Add Feeds and Update All Feeds
         working-directory: ./openwrt
         run: |
-          echo "src-git nikki https://github.com" >> feeds.conf.default
-          echo "src-git daeuniverse https://github.com" >> feeds.conf.default
+          echo "src-git nikki ${NIKKI_FEED}" >> feeds.conf.default
+          echo "src-git passwall_packages ${PASSWALL_PKG_FEED}" >> feeds.conf.default
+          echo "src-git passwall2 ${PASSWALL2_FEED}" >> feeds.conf.default
+          if [ -n "$HONK_FEED" ]; then
+            echo "src-git honk ${HONK_FEED}" >> feeds.conf.default
+          fi
+          cat feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
       - name: Inject NRadio-C8-New688 DTS & Board Support
         working-directory: ./openwrt
         run: |
-          cp target/linux/mediatek/dts/mt7981b-nradio-c8-668gl.dts target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
-          sed -i 's/NRadio C8-668GL/GWRT (NRadio C8-New688)/g' target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
-          sed -i 's/nradio,c8-668gl/nradio,c8-new688/g' target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
-          sed -i '/wifi {/,/};/ s/gpios = <&pio 13/gpios = <&pio 34/' target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
+          SRC_DTS=target/linux/mediatek/dts/mt7981b-nradio-c8-668gl.dts
+          DTS=target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
+          [ -f "$SRC_DTS" ] || { echo "找不到 $SRC_DTS"; ls target/linux/mediatek/dts | grep -i nradio; exit 1; }
 
-          python3 - << 'EOF'
-          import re
-          dts_path = "target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts"
-          with open(dts_path, "r") as f:
-              content = f.read()
+          cp "$SRC_DTS" "$DTS"
+          sed -i 's/NRadio C8-668GL/GWRT (NRadio C8-New688)/g' "$DTS"
+          sed -i 's/nradio,c8-668gl/nradio,c8-new688/g' "$DTS"
+          sed -i '/wifi {/,/};/ s/gpios = <&pio 13/gpios = <&pio 34/' "$DTS"
 
+          python3 - "$DTS" << 'EOF'
+          import re, sys
+          dts_path = sys.argv[1]
+          content = open(dts_path).read()
+
+          # 移除原本的 chosen 節點
           content = re.sub(r'\bchosen\s*\{[^}]*\};', '', content, flags=re.DOTALL)
 
           extra_nodes = """
@@ -96,26 +122,47 @@ jobs:
           """
 
           if "pwm-fan" not in content:
-              idx = content.rfind("};")
-              content = content[:idx] + extra_nodes + "\n};\n"
+              # 插入到根節點 "/ {" 之後，而不是檔案最後一個 "};"
+              m = re.search(r'^/\s*\{\s*$', content, flags=re.MULTILINE)
+              if not m:
+                  sys.exit("DTS 中找不到根節點 '/ {'")
+              content = content[:m.end()] + "\n" + extra_nodes + content[m.end():]
 
-          with open(dts_path, "w") as f:
-              f.write(content)
+          # PWM 控制器預設多半是 disabled，要啟用才能驅動風扇
+          if not re.search(r'^&pwm\s*\{', content, flags=re.MULTILINE):
+              content += '\n&pwm {\n\tstatus = "okay";\n};\n'
+
+          open(dts_path, "w").write(content)
           EOF
 
           python3 - << 'EOF'
+          import re, sys
           mk_path = "target/linux/mediatek/image/filogic.mk"
-          with open(mk_path, "r") as f:
-              mk = f.read()
+          mk = open(mk_path).read()
+          if "nradio_c8-new688" in mk:
+              sys.exit(0)
 
-          new_device = """
+          if re.search(r'^define Device/nradio_c8-668gl\s*$', mk, flags=re.MULTILINE):
+              # 繼承 668GL 的分割區 / 映像格式，只覆蓋型號與 DTS
+              new_device = """
+          define Device/nradio_c8-new688
+            $(call Device/nradio_c8-668gl)
+            DEVICE_MODEL := C8-New688 (GWRT)
+            DEVICE_DTS := mt7981b-nradio-c8-new688
+            DEVICE_PACKAGES += kmod-usb-net-qmi-wwan kmod-usb-serial-option uqmi umbim kmod-hwmon-pwmfan
+            SUPPORTED_DEVICES += nradio,c8-668gl
+          endef
+          TARGET_DEVICES += nradio_c8-new688
+          """
+          else:
+              new_device = """
           define Device/nradio_c8-new688
             DEVICE_VENDOR := NRadio
             DEVICE_MODEL := C8-New688 (GWRT)
             DEVICE_DTS := mt7981b-nradio-c8-new688
             DEVICE_DTS_DIR := ../dts
             DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware \\
-          \tkmod-usb-net-qmi-wwan kmod-usb-serial-option uqmi umbim
+          \tkmod-usb-net-qmi-wwan kmod-usb-serial-option uqmi umbim kmod-hwmon-pwmfan
             KERNEL := kernel-bin | lzma | fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
             KERNEL_INITRAMFS := kernel-bin | lzma | \\
           \tfit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initramfs | pad-to 64k
@@ -123,13 +170,13 @@ jobs:
           endef
           TARGET_DEVICES += nradio_c8-new688
           """
-          if "nradio_c8-new688" not in mk:
-              mk += "\n" + new_device
-              with open(mk_path, "w") as f:
-                  f.write(mk)
+          open(mk_path, "a").write("\n" + new_device)
           EOF
 
-          grep -rl "nradio,c8-668gl" target/linux/mediatek/filogic/base-files/ | xargs -r sed -i 's/nradio,c8-668gl/nradio,c8-668gl|\\\n\tnradio,c8-new688/g'
+          # 讓 base-files 裡所有針對 668gl 的 case 分支也匹配 new688
+          grep -rl "nradio,c8-668gl" target/linux/mediatek/filogic/base-files/ \
+            | xargs -r sed -i 's/nradio,c8-668gl/nradio,c8-668gl|nradio,c8-new688/g'
+          grep -rn "c8-new688" target/linux/mediatek/filogic/base-files/ || true
 
       - name: Custom GWRT Settings, Kernel eBPF/BTF & Packages
         working-directory: ./openwrt
@@ -142,10 +189,10 @@ jobs:
           CONFIG_TARGET_mediatek_filogic=y
           CONFIG_TARGET_mediatek_filogic_DEVICE_nradio_c8-new688=y
 
-          # 開啟 Kernel 6.12 完整 eBPF / BTF 支援 (Honk / dae / NaiLink 必備)
+          # Kernel eBPF / BTF 支援 (dae / Honk 必備)
           CONFIG_KERNEL_DEBUG_INFO=y
           CONFIG_KERNEL_DEBUG_INFO_BTF=y
-          CONFIG_KERNEL_DEBUG_INFO_REDUCED=n
+          # CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
           CONFIG_KERNEL_BPF_EVENTS=y
           CONFIG_KERNEL_CGROUP_BPF=y
           CONFIG_KERNEL_XDP_SOCKETS=y
@@ -157,21 +204,21 @@ jobs:
           CONFIG_PACKAGE_kmod-nft-socket=y
           CONFIG_PACKAGE_kmod-tun=y
 
-          # 1. Honk (dae eBPF 數據平面 + sing-box 鏈式代理 + Doona Web 控制台)
+          # 1. Honk（需要 HONK_FEED 有值才會存在）
           CONFIG_PACKAGE_honk=y
           CONFIG_PACKAGE_luci-app-honk=y
 
-          # 2. HomeProxy (sing-box 核心 + detour 二次代理)
+          # 2. HomeProxy
           CONFIG_PACKAGE_luci-app-homeproxy=y
           CONFIG_PACKAGE_sing-box=y
           CONFIG_PACKAGE_luci-i18n-homeproxy-zh-cn=y
 
-          # 3. Nikki (mihomo 核心 + dialer-proxy 二次代理 + 即時日誌面板)
+          # 3. Nikki
           CONFIG_PACKAGE_luci-app-nikki=y
           CONFIG_PACKAGE_nikki=y
           CONFIG_PACKAGE_luci-i18n-nikki-zh-cn=y
 
-          # 4. PassWall 2 (圖形化前置二次代理)
+          # 4. PassWall 2
           CONFIG_PACKAGE_luci-app-passwall2=y
           CONFIG_PACKAGE_luci-i18n-passwall2-zh-cn=y
 
@@ -184,7 +231,7 @@ jobs:
           CONFIG_PACKAGE_kmod-usb-serial-option=y
           CONFIG_PACKAGE_kmod-hwmon-pwmfan=y
 
-          # 基礎實用工具 (含 NaiLink 一鍵安裝所需的 ca-bundle / curl / ip-full)
+          # 基礎實用工具
           CONFIG_PACKAGE_luci=y
           CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
           CONFIG_PACKAGE_luci-app-ttyd=y
@@ -196,17 +243,34 @@ jobs:
 
           make defconfig
 
+      - name: Verify config (make defconfig 會靜默丟掉找不到的套件)
+        working-directory: ./openwrt
+        run: |
+          FAIL=0
+          grep -q "^CONFIG_TARGET_mediatek_filogic_DEVICE_nradio_c8-new688=y" .config \
+            || { echo "::error::裝置 nradio_c8-new688 沒被選上"; FAIL=1; }
+          grep -q "^CONFIG_KERNEL_DEBUG_INFO_BTF=y" .config \
+            || { echo "::error::BTF 沒有開啟"; FAIL=1; }
+          for p in luci-app-homeproxy sing-box luci-app-nikki nikki luci-app-passwall2 \
+                   honk luci-app-honk luci-app-modem atinout kmod-hwmon-pwmfan; do
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config \
+              && echo "OK      $p" \
+              || echo "::warning::套件 $p 不在 .config（feed 裡沒有或相依不滿足）"
+          done
+          exit $FAIL
+
       - name: Download source packages
         working-directory: ./openwrt
         run: make download -j$(nproc)
 
       - name: Compile GWRT Firmware
         working-directory: ./openwrt
-        run: make -j$(nproc) V=s
+        run: |
+          make -j$(nproc) || make -j1 V=s
+          df -h /
 
       - name: Upload Firmware Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: GWRT-NRadio-C8-New688-Kernel6.12
           path: openwrt/bin/targets/mediatek/filogic/*nradio_c8-new688*
-
