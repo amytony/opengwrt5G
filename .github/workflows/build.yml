@@ -1,0 +1,190 @@
+name: Build GWRT (ImmortalWrt 25.12 Kernel 6.12)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+env:
+  REPO_URL: https://github.com
+  REPO_BRANCH: openwrt-25.12
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Initialization environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gcc-multilib g++-multilib gettext \
+            genisoimage git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool llvm lrzsz msmtp ninja-build p7zip p7zip-full patch pkgconf \
+            python3 python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion \
+            swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+
+      - name: Clone ImmortalWrt 25.12 source code
+        run: |
+          git clone --depth 1 $REPO_URL -b $REPO_BRANCH openwrt
+
+      - name: Update & Install feeds
+        working-directory: ./openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Inject NRadio-C8-New688 DTS & Board Support
+        working-directory: ./openwrt
+        run: |
+          # 1. 基於 nradio_c8-668gl 生成專屬的 mt7981b-nradio-c8-new688.dts
+          cp target/linux/mediatek/dts/mt7981b-nradio-c8-668gl.dts target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
+          
+          # 修改型號名稱與 Wi-Fi LED 腳位 (GPIO 13 -> GPIO 34)
+          sed -i 's/NRadio C8-668GL/GWRT (NRadio C8-New688)/g' target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
+          sed -i 's/nradio,c8-668gl/nradio,c8-new688/g' target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
+          sed -i '/wifi {/,/};/ s/gpios = <&pio 13/gpios = <&pio 34/' target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
+
+          # 2. 追加風扇電源 (GPIO 27)、風扇轉速 (GPIO 28)、雙SIM切換 (GPIO 29/30) 與溫控 PWM 風扇節點
+          python3 - << 'EOF'
+          dts_path = "target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts"
+          with open(dts_path, "r") as f:
+              content = f.read()
+
+          extra_nodes = """
+          \tgpio_export {
+          \t\tcompatible = "gpio-export";
+          \t\t#size-cells = <0>;
+
+          \t\tfanpower {
+          \t\t\tgpio-export,name = "fan-hw";
+          \t\t\tgpio-export,output = <1>;
+          \t\t\tgpios = <&pio 27 GPIO_ACTIVE_HIGH>;
+          \t\t};
+
+          \t\tfanfg {
+          \t\t\tgpio-export,name = "fan-fg";
+          \t\t\tgpios = <&pio 28 GPIO_ACTIVE_HIGH>;
+          \t\t};
+
+          \t\tcpesel0 {
+          \t\t\tgpio-export,name = "cpe-sel0";
+          \t\t\tgpio-export,output = <0>;
+          \t\t\tgpios = <&pio 29 GPIO_ACTIVE_HIGH>;
+          \t\t};
+
+          \t\tcpesel1 {
+          \t\t\tgpio-export,name = "cpe-sel1";
+          \t\t\tgpio-export,output = <0>;
+          \t\t\tgpios = <&pio 30 GPIO_ACTIVE_HIGH>;
+          \t\t};
+          \t};
+
+          \tfan: pwm-fan {
+          \t\tcompatible = "pwm-fan";
+          \t\t#cooling-cells = <2>;
+          \t\tpwms = <&pwm 0 40000 0>;
+          \t\tcooling-levels = <0 80 140 200 255>;
+          \t};
+          """
+
+          if "pwm-fan" not in content:
+              idx = content.rfind("};")
+              content = content[:idx] + extra_nodes + "\n};\n"
+
+          with open(dts_path, "w") as f:
+              f.write(content)
+          EOF
+
+          # 3. 註冊機型到 filogic.mk 與網路/LED初始化腳本
+          python3 - << 'EOF'
+          mk_path = "target/linux/mediatek/image/filogic.mk"
+          with open(mk_path, "r") as f:
+              mk = f.read()
+
+          new_device = """
+          define Device/nradio_c8-new688
+            DEVICE_VENDOR := NRadio
+            DEVICE_MODEL := C8-New688 (GWRT)
+            DEVICE_DTS := mt7981b-nradio-c8-new688
+            DEVICE_DTS_DIR := ../dts
+            DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware \\
+          \tkmod-usb-net-qmi-wwan kmod-usb-serial-option uqmi umbim
+            KERNEL := kernel-bin | lzma | fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
+            KERNEL_INITRAMFS := kernel-bin | lzma | \\
+          \tfit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initramfs | pad-to 64k
+            IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+          endef
+          TARGET_DEVICES += nradio_c8-new688
+          """
+          if "nradio_c8-new688" not in mk:
+              mk += "\n" + new_device
+              with open(mk_path, "w") as f:
+                  f.write(mk)
+          EOF
+
+          # 4. 關聯網路與 LED 設定
+          grep -rl "nradio,c8-668gl" target/linux/mediatek/filogic/base-files/ | xargs -r sed -i 's/nradio,c8-668gl/nradio,c8-668gl|\\\n\tnradio,c8-new688/g'
+
+      - name: Custom GWRT Settings & Packages
+        working-directory: ./openwrt
+        run: |
+          # 自訂系統名稱為 GWRT，預設管理 IP 保持 192.168.66.1 方便無縫替換
+          sed -i 's/ImmortalWrt/GWRT/g' package/base-files/files/bin/config_generate
+          sed -i 's/192.168.1.1/192.168.66.1/g' package/base-files/files/bin/config_generate
+
+          cat << 'EOF' > .config
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_filogic=y
+          CONFIG_TARGET_mediatek_filogic_DEVICE_nradio_c8-new688=y
+
+          # HomeProxy 與 sing-box 核心 (nftables TProxy + TUN)
+          CONFIG_PACKAGE_luci-app-homeproxy=y
+          CONFIG_PACKAGE_sing-box=y
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          CONFIG_PACKAGE_kmod-nft-socket=y
+          CONFIG_PACKAGE_kmod-tun=y
+
+          # 5G 模組與風扇支援
+          CONFIG_PACKAGE_luci-app-modem=y
+          CONFIG_PACKAGE_uqmi=y
+          CONFIG_PACKAGE_umbim=y
+          CONFIG_PACKAGE_atinout=y
+          CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
+          CONFIG_PACKAGE_kmod-usb-serial-option=y
+          CONFIG_PACKAGE_kmod-hwmon-pwmfan=y
+
+          # 基礎實用工具
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-homeproxy-zh-cn=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_htop=y
+          EOF
+
+          make defconfig
+
+      - name: Download source packages
+        working-directory: ./openwrt
+        run: make download -j$(nproc)
+
+      - name: Compile GWRT Firmware
+        working-directory: ./openwrt
+        run: make -j$(nproc) V=s
+
+      - name: Upload Firmware Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: GWRT-NRadio-C8-New688-Kernel6.12
+          path: openwrt/bin/targets/mediatek/filogic/*nradio_c8-new688*
