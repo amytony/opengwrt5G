@@ -56,13 +56,21 @@ jobs:
           sed -i 's/nradio,c8-668gl/nradio,c8-new688/g' target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
           sed -i '/wifi {/,/};/ s/gpios = <&pio 13/gpios = <&pio 34/' target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
 
-          # 2. 追加風扇電源 (GPIO 27)、風扇轉速 (GPIO 28)、雙SIM切換 (GPIO 29/30) 與溫控 PWM 風扇節點
+          # 2. 注入雙系統 rootfs_2nd 啟動參數、風扇電源 (GPIO 27)、風扇轉速 (GPIO 28)、雙SIM切換 (GPIO 29/30) 與溫控 PWM 風扇節點
           python3 - << 'EOF'
+          import re
           dts_path = "target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts"
           with open(dts_path, "r") as f:
               content = f.read()
 
+          # 移除原本可能存在的 chosen 節點，避免與 rootfs_2nd 衝突
+          content = re.sub(r'\bchosen\s*\{[^}]*\};', '', content, flags=re.DOTALL)
+
           extra_nodes = """
+          \tchosen {
+          \t\tbootargs = "console=ttyS0,115200n1 loglevel=8 earlycon=uart8250,mmio32,0x11002000 root=PARTLABEL=rootfs_2nd rootfstype=squashfs,f2fs";
+          \t};
+
           \tgpio_export {
           \t\tcompatible = "gpio-export";
           \t\t#size-cells = <0>;
@@ -107,7 +115,7 @@ jobs:
               f.write(content)
           EOF
 
-          # 3. 註冊機型到 filogic.mk 與網路/LED初始化腳本
+          # 3. 註冊機型到 filogic.mk
           python3 - << 'EOF'
           mk_path = "target/linux/mediatek/image/filogic.mk"
           with open(mk_path, "r") as f:
@@ -140,7 +148,7 @@ jobs:
       - name: Custom GWRT Settings & Packages
         working-directory: ./openwrt
         run: |
-          # 自訂系統名稱為 GWRT，預設管理 IP 保持 192.168.66.1 方便無縫替換
+          # 自訂系統名稱為 GWRT，預設管理 IP 保持 192.168.66.1
           sed -i 's/ImmortalWrt/GWRT/g' package/base-files/files/bin/config_generate
           sed -i 's/192.168.1.1/192.168.66.1/g' package/base-files/files/bin/config_generate
 
