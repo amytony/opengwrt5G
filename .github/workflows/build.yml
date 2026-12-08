@@ -1,4 +1,4 @@
-name: Build GWRT (ImmortalWrt 25.12 Kernel 6.12)
+name: Build GWRT (ImmortalWrt Kernel 6.12 + eBPF/BTF)
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
 
 env:
   REPO_URL: https://github.com
-  REPO_BRANCH: openwrt-25.12
+  REPO_BRANCH: master
   TZ: Asia/Shanghai
 
 jobs:
@@ -24,33 +24,33 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo -E apt-get -qq update
-          sudo -E apt-get -qq install -y build-essential clang flex bison g++ gawk \
-            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
-            python3-setuptools rsync swig unzip zlib1g-dev file wget \
-            device-tree-compiler python3-pyelftools qemu-utils ccache
+          sudo -E apt-get -qq install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio curl device-tree-compiler dwarves flex gawk gettext genisoimage git gperf haveged \
+            help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool lrzsz msmtp \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pyelftools python3-setuptools qemu-utils rsync \
+            rustc cargo scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
 
-      - name: Clone ImmortalWrt 25.12 source code
+      - name: Clone ImmortalWrt Kernel 6.12 source code
         run: |
           git clone --depth 1 $REPO_URL -b $REPO_BRANCH openwrt
 
-      - name: Update & Install feeds
+      - name: Add Nikki & Honk Feeds and Update All Feeds
         working-directory: ./openwrt
         run: |
+          echo "src-git nikki https://github.com" >> feeds.conf.default
+          echo "src-git daeuniverse https://github.com" >> feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
       - name: Inject NRadio-C8-New688 DTS & Board Support
         working-directory: ./openwrt
         run: |
-          # 1. 基於 nradio_c8-668gl 生成專屬的 mt7981b-nradio-c8-new688.dts
           cp target/linux/mediatek/dts/mt7981b-nradio-c8-668gl.dts target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
-          
-          # 修改型號名稱與 Wi-Fi LED 腳位 (GPIO 13 -> GPIO 34)
           sed -i 's/NRadio C8-668GL/GWRT (NRadio C8-New688)/g' target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
           sed -i 's/nradio,c8-668gl/nradio,c8-new688/g' target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
           sed -i '/wifi {/,/};/ s/gpios = <&pio 13/gpios = <&pio 34/' target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts
 
-          # 2. 注入雙系統 rootfs_2nd 啟動參數、風扇電源 (GPIO 27)、風扇轉速 (GPIO 28)、雙SIM切換 (GPIO 29/30) 與溫控 PWM 風扇節點
           python3 - << 'EOF'
           import re
           dts_path = "target/linux/mediatek/dts/mt7981b-nradio-c8-new688.dts"
@@ -108,7 +108,6 @@ jobs:
               f.write(content)
           EOF
 
-          # 3. 註冊機型到 filogic.mk
           python3 - << 'EOF'
           mk_path = "target/linux/mediatek/image/filogic.mk"
           with open(mk_path, "r") as f:
@@ -135,10 +134,9 @@ jobs:
                   f.write(mk)
           EOF
 
-          # 4. 關聯網路與 LED 設定
           grep -rl "nradio,c8-668gl" target/linux/mediatek/filogic/base-files/ | xargs -r sed -i 's/nradio,c8-668gl/nradio,c8-668gl|\\\n\tnradio,c8-new688/g'
 
-      - name: Custom GWRT Settings & Packages
+      - name: Custom GWRT Settings, Kernel eBPF/BTF & Packages
         working-directory: ./openwrt
         run: |
           sed -i 's/ImmortalWrt/GWRT/g' package/base-files/files/bin/config_generate
@@ -149,12 +147,38 @@ jobs:
           CONFIG_TARGET_mediatek_filogic=y
           CONFIG_TARGET_mediatek_filogic_DEVICE_nradio_c8-new688=y
 
-          # HomeProxy 與 sing-box 核心 (nftables TProxy + TUN)
-          CONFIG_PACKAGE_luci-app-homeproxy=y
-          CONFIG_PACKAGE_sing-box=y
+          # 開啟 Kernel 6.12 完整 eBPF / BTF 支援 (Honk / dae / NaiLink 必備)
+          CONFIG_KERNEL_DEBUG_INFO=y
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          CONFIG_KERNEL_DEBUG_INFO_REDUCED=n
+          CONFIG_KERNEL_BPF_EVENTS=y
+          CONFIG_KERNEL_CGROUP_BPF=y
+          CONFIG_KERNEL_XDP_SOCKETS=y
+          CONFIG_PACKAGE_kmod-sched-bpf=y
+          CONFIG_PACKAGE_kmod-sched-core=y
+          CONFIG_PACKAGE_kmod-veth=y
+          CONFIG_PACKAGE_kmod-nft-queue=y
           CONFIG_PACKAGE_kmod-nft-tproxy=y
           CONFIG_PACKAGE_kmod-nft-socket=y
           CONFIG_PACKAGE_kmod-tun=y
+
+          # 1. Honk (dae eBPF 數據平面 + sing-box 鏈式代理 + Doona Web 控制台)
+          CONFIG_PACKAGE_honk=y
+          CONFIG_PACKAGE_luci-app-honk=y
+
+          # 2. HomeProxy (sing-box 核心 + detour 二次代理)
+          CONFIG_PACKAGE_luci-app-homeproxy=y
+          CONFIG_PACKAGE_sing-box=y
+          CONFIG_PACKAGE_luci-i18n-homeproxy-zh-cn=y
+
+          # 3. Nikki (mihomo 核心 + dialer-proxy 二次代理 + 即時日誌面板)
+          CONFIG_PACKAGE_luci-app-nikki=y
+          CONFIG_PACKAGE_nikki=y
+          CONFIG_PACKAGE_luci-i18n-nikki-zh-cn=y
+
+          # 4. PassWall 2 (圖形化前置二次代理)
+          CONFIG_PACKAGE_luci-app-passwall2=y
+          CONFIG_PACKAGE_luci-i18n-passwall2-zh-cn=y
 
           # 5G 模組與風扇支援
           CONFIG_PACKAGE_luci-app-modem=y
@@ -165,12 +189,14 @@ jobs:
           CONFIG_PACKAGE_kmod-usb-serial-option=y
           CONFIG_PACKAGE_kmod-hwmon-pwmfan=y
 
-          # 基礎實用工具
+          # 基礎實用工具 (含 NaiLink 一鍵安裝所需的 ca-bundle / curl / ip-full)
           CONFIG_PACKAGE_luci=y
           CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
-          CONFIG_PACKAGE_luci-i18n-homeproxy-zh-cn=y
           CONFIG_PACKAGE_luci-app-ttyd=y
           CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_ip-full=y
           EOF
 
           make defconfig
