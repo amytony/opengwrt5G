@@ -74,7 +74,7 @@ jobs:
           cp "$SRC_DTS" "$DTS"
           sed -i 's/NRadio C8-668GL/GWRT (NRadio C8-New688)/g' "$DTS"
           sed -i 's/nradio,c8-668gl/nradio,c8-new688/g' "$DTS"
-          sed -i '/wifi {/,/};/ s/gpios = <&pio 13/gpios = <&pio 34/' "$DTS"
+          sed -i '/wifi {/,/};/ s/gpios = <\&pio 13/gpios = <\&pio 34/' "$DTS"
 
           python3 - "$DTS" << 'EOF'
           import re, sys
